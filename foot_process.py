@@ -21,7 +21,7 @@ class foot_detector():
         # self.target_ids = [44, 88, 11, 68]
         self.target_ids = [11, 68]
         # self.foot_predict = YOLO(r"E:\OpenCV_mobbo_works\mobbo_3d_env_full_version\300_3points_foot_model_6thmarch\weights\best.pt") for three point model
-        self.foot_predict = YOLO(r"E:\OpenCV_mobbo_works\model_based_BoS\notebooks\runs\pose\mannually annotated line foot YOLO_Model\weights\best.pt")
+        self.foot_predict = YOLO(r"E:\mobbo_works\mobbo_3d_env_full_version\model\foot_pose_2pt.pt")
         self.keypoints = None
         self.combained_keypoint={}
         self.data=None

@@ -24,8 +24,6 @@ class MobboData:
 
         self.foot_recorder = FootDataRecorder()
 
- 
-
         self.UDP_IP = self.local_ip.Local_ip()[0]
         self.UDP_PORT = 23000
         self.MESSAGE = "Hey!mobbos"
@@ -39,6 +37,9 @@ class MobboData:
 
         self.left_points=None
         self.right_points=None
+
+        # Message counter for reduced verbosity
+        self._message_counters = {}
         
         # # Create base folder for storing CSV files
         # base_path = os.getcwd()
@@ -101,8 +102,15 @@ class MobboData:
                     else:
                         continue
                     self.cop_data[addr] = (copx, copy, w)
-                    print(f"Received data from {addr}: COPx={copx:+3.3f}, COPy={copy:+3.3f}, W={w:+3.3f}", end='\r')
-                    # print(f"Received data from {addr}: COPx={copx:+3.3f}, COPy={copy:+3.3f}, W={w:+3.3f}" )
+                    # Reduced verbosity - only log every 50th message per address
+                    self._message_counters[addr] = self._message_counters.get(addr, 0) + 1
+
+                    # Only print every 50th message to reduce console spam
+                    if self._message_counters[addr] % 50 == 0:
+                        print(f"[{self._message_counters[addr]}] {addr}: COPx={copx:+.3f}, COPy={copy:+.3f}, W={w:+.3f}")
+
+                    # For debugging, uncomment the line below
+                    # print(f"Received data from {addr}: COPx={copx:+3.3f}, COPy={copy:+3.3f}, W={w:+3.3f}", end='\r')
 
                     sys.stdout.flush()
                     current_time = time.time()

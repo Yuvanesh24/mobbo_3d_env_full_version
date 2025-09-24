@@ -1,55 +1,356 @@
 
-# the cop and key point all are get correctly 
-# the multiple cop of individual to plot in seperate board  and gcop is plot 
+#!/usr/bin/env python3
+"""
+Optimized MOBBO 3D Motion Analysis System
 
-from Graph_window_main import*
-from loading_process_widget import*
-from board_update_plot_graph import*
+Main application for real-time biomechanical analysis combining:
+- RealSense camera data
+- ArUco board positioning
+- Human pose estimation
+- Foot keypoint detection
+- Center of pressure calculation
+"""
+
+import sys
+import time
+import threading
+import logging
+from typing import Dict, List, Optional, Tuple, Any
+from dataclasses import dataclass, field
+from contextlib import contextmanager
+
+import numpy as np
+import cv2
+from PyQt5 import QtWidgets, QtCore
+
+# Specific imports instead of wildcards
+from Graph_window_main import (
+    ArUco3DVisualizer, data_lock, pose_3d_keypoints, gcop1, angles,
+    left_heel_vector, left_toe_vector, right_heel_vector, right_toe_vector,
+    MAT, DIST, pose, keypoints, varboard, referenceboard
+)
+from loading_process_widget import LoadingWindow, BOSWorker, ResetButtonProcess
+from board_update_plot_graph import BoardMeshPlotter
+from Frame_Process import Frame_Process
+from board_pose_estimator import board_pose_estimator
+from foot_process import foot_detector
+from foot_recorder import FootDataRecorder
+from base_of_support_lib import (
+    get_any_3d_points, get_rectangle_corners_3d, plot_rectangle_3d_points
+)
+from sea_library import (
+    return_BOS_vectors_singlekeypoint, get_keypoints_3d_sealibrary,
+    get_all_angles_from_18x3
+)
+from pyqtlibrary import (
+    create_foot_polygon_3d, return_BOS_vectors_singlekeypoint_pyqt
+)
+from noisecancellation import update_buffer
+from COP_wifi_data import MobboData
 
 
-class BOSEstimator(): 
-    def __init__(self,frame ):
-        self.frame=frame
+# Configuration constants
+CONFIG = {
+    'SLEEP_INTERVALS': {
+        'BOS_LOOP': 0.008,  # Reduced from 0.01 for better responsiveness
+        'ARUCO_LOOP': 0.005,  # Faster processing
+        'BOARD_SETUP': 0.3,   # Reduced from 0.5
+        'ERROR_RECOVERY': 0.1
+    },
+    'FOOT_PARAMS': {
+        'LENGTH': 0.27, 'WIDTH': 0.07, 'TOE_WIDTH': 0.1, 'HEIGHT': 0.020
+    },
+    'ROTATION_180': np.array([[-1, 0, 0], [0, -1, 0], [0, 0, 1]], dtype=np.float32),
+    'CAMERA_DIMS': (1280, 720)
+}
+
+# Setup logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ThreadState:
+    """Thread state management"""
+    bos_running: bool = False
+    aruco_running: bool = False
+    stop_requested: bool = False
+
+
+@dataclass
+class BoardData:
+    """Consolidated board data structure"""
+    points_3d: Dict[int, np.ndarray] = field(default_factory=dict)
+    translations: Dict[int, np.ndarray] = field(default_factory=dict)
+    rotations: Dict[int, np.ndarray] = field(default_factory=dict)
+    ip_addresses: Dict[int, str] = field(default_factory=dict)
+    relative_translations: Dict[int, np.ndarray] = field(default_factory=dict)
+    relative_rotations: Dict[int, np.ndarray] = field(default_factory=dict)
+    reference_ip: Optional[str] = None
+    reference_id: Optional[int] = None
+    reference_translation: Optional[np.ndarray] = None
+    reference_rotation: Optional[np.ndarray] = None
+
+
+class BoardManager:
+    """Manages ArUco board detection and coordinate transformations"""
+
+    def __init__(self):
+        self.board_pose_estimator = board_pose_estimator()
+        self._lock = threading.RLock()
+
+    def detect_and_setup_boards(self, frame) -> BoardData:
+        """Detect boards and setup coordinate system"""
+        try:
+            board_pose_data = self.board_pose_estimator.board_pose(frame)
+            if not board_pose_data:
+                logger.warning("No board pose data detected")
+                return BoardData()
+
+            return self._process_board_data(board_pose_data)
+        except Exception as e:
+            logger.error(f"Board detection failed: {e}")
+            return BoardData()
+
+    def _process_board_data(self, board_pose_data: List) -> BoardData:
+        """Process raw board data into structured format"""
+        board_data = BoardData()
+
+        # Extract data efficiently
+        translations = []
+        rotation_matrices = []
+        ip_addresses = []
+        ids = []
+
+        for board_info in board_pose_data:
+            data = board_info[0]
+            translation = data['board_translation'].reshape(3, 1)
+            rotation_matrix = data['rotation_matrix'].reshape(3, 3)
+            board_address = data['ip_address']
+            board_ids = data['board_aruco_ids'].flatten().tolist()
+
+            ids.extend(board_ids)
+            translations.append(translation)
+            rotation_matrices.append(rotation_matrix)
+            ip_addresses.append(board_address)
+
+        # Find reference board (closest to camera)
+        distances = [t[2, 0] for t in translations]
+        ref_index = np.argmin(distances)
+
+        board_data.reference_ip = ip_addresses[ref_index]
+        board_data.reference_id = ids[ref_index]
+        board_data.reference_translation = translations[ref_index]
+        board_data.reference_rotation = cv2.Rodrigues(rotation_matrices[ref_index])[0]
+
+        # Process all boards
+        with self._lock:
+            for i, (translation, rotation_matrix, ip_addr, board_id) in enumerate(
+                zip(translations, rotation_matrices, ip_addresses, ids)
+            ):
+                board_data.ip_addresses[board_id] = ip_addr
+                board_data.translations[board_id] = translation
+                board_data.rotations[board_id] = rotation_matrix
+
+                # Calculate 3D board points
+                board_points_3d, _ = get_rectangle_corners_3d(
+                    translation, cv2.Rodrigues(rotation_matrix)[0],
+                    MAT, DIST, 0.6, 0.45
+                )
+
+                board_position = plot_rectangle_3d_points(
+                    board_data.reference_translation, board_data.reference_rotation,
+                    board_data.reference_translation, board_data.reference_rotation,
+                    board_points_3d
+                )
+                board_data.points_3d[board_id] = board_position
+
+                # Calculate relative transformations for non-reference boards
+                if i != ref_index:
+                    ref_rot_T = np.transpose(rotation_matrices[ref_index])
+                    board_data.relative_rotations[board_id] = np.matmul(
+                        ref_rot_T, rotation_matrix
+                    )
+                    board_data.relative_translations[board_id] = np.matmul(
+                        ref_rot_T, (translation - board_data.reference_translation)
+                    )
+
+        return board_data
+
+
+class CoordinateTransformer:
+    """Handles 3D coordinate transformations and CoP calculations"""
+
+    def __init__(self):
+        self._rotation_180 = CONFIG['ROTATION_180']
+
+    def transform_cop_data(self, mobbo_data, board_data: BoardData) -> Tuple[List, float]:
+        """Transform CoP data to reference coordinate system"""
+        if not mobbo_data.cop_data or len(mobbo_data.cop_data) < 2:
+            return [], 0.0
+
+        total_weighted_cop = np.zeros((3, 1), dtype=np.float32)
+        total_weight = 0.0
+        all_cops = []
+
+        # Pre-normalize reference IP for comparison
+        ref_ip_normalized = str(board_data.reference_ip).strip().lower()
+
+        for addr, (copx, copy, weight) in mobbo_data.cop_data.items():
+            cop = np.array([[copx], [copy], [0]], dtype=np.float32)
+
+            # Apply 180-degree rotation and scale
+            cop_transformed = np.matmul(self._rotation_180.T, cop) / 100.0
+
+            board_ip_normalized = str(addr[0]).strip().lower()
+
+            if board_ip_normalized != ref_ip_normalized:
+                # Find board ID and apply relative transformation
+                board_id = self._find_board_id_by_ip(
+                    board_data.ip_addresses, board_ip_normalized
+                )
+                if board_id and board_id in board_data.relative_rotations:
+                    cop_transformed = np.matmul(
+                        board_data.relative_rotations[board_id], cop_transformed
+                    )
+                    cop_transformed += board_data.relative_translations[board_id]
+
+            all_cops.append((cop_transformed, weight))
+            total_weighted_cop += weight * cop_transformed
+            total_weight += weight
+
+        # Sort by weight (descending)
+        all_cops.sort(key=lambda x: x[1], reverse=True)
+        return all_cops, total_weight
+
+    @staticmethod
+    def _find_board_id_by_ip(ip_dict: Dict[int, str], target_ip: str) -> Optional[int]:
+        """Find board ID by IP address"""
+        for board_id, ip_addr in ip_dict.items():
+            if str(ip_addr).strip().lower() == target_ip:
+                return board_id
+        return None
+
+
+class ThreadManager:
+    """Manages thread lifecycle and synchronization"""
+
+    def __init__(self):
+        self.state = ThreadState()
+        self._threads = {}
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def thread_context(self, name: str):
+        """Context manager for safe thread operations"""
+        try:
+            yield
+        except Exception as e:
+            logger.error(f"Thread {name} error: {e}")
+        finally:
+            with self._lock:
+                if name in self._threads:
+                    del self._threads[name]
+
+    def start_thread(self, name: str, target, args=()) -> bool:
+        """Start a managed thread"""
+        with self._lock:
+            if name in self._threads and self._threads[name].is_alive():
+                logger.warning(f"Thread {name} already running")
+                return False
+
+            thread = threading.Thread(target=target, args=args, daemon=True)
+            thread.start()
+            self._threads[name] = thread
+            logger.info(f"Started thread: {name}")
+            return True
+
+    def stop_all(self):
+        """Stop all managed threads"""
+        self.state.stop_requested = True
+
+        with self._lock:
+            for name, thread in self._threads.items():
+                if thread.is_alive():
+                    logger.info(f"Stopping thread: {name}")
+                    try:
+                        thread.join(timeout=2.0)
+                        if thread.is_alive():
+                            logger.warning(f"Thread {name} did not stop gracefully")
+                    except Exception as e:
+                        logger.error(f"Error stopping thread {name}: {e}")
+
+            self._threads.clear()
+
+        logger.info("All threads stopped")
+
+
+class BOSEstimator:
+    """Optimized Base of Support Estimator with improved architecture"""
+
+    def __init__(self, frame: Frame_Process):
+        self.frame = frame
         self.mobbo = MobboData()
-        self.board_pose = board_pose_estimator()
-        self.foot_detection_model=foot_detector()  
+        self.foot_detection_model = foot_detector()
         self.recorder = FootDataRecorder()
-        self.board_1_points_3d = None  
-        self.board_2_points_3d = None  
-        self.board_point_lock=threading.Lock()
-        self.other_translation = None  # translation of the other board
-        self.sother_rotation_matrix = None  # rotation matrix of the other board
-        self.weight_1=None
-        self.weight_2=None
-        self.camera_widget = None  # Initialize camera_widget as None    
-        self.Cop_thread=None
-        self.bos_thread=None
-        self.aruco_thread_=None
-        self.bos_thread_running=False 
-        self.Cop_thread_running=True
-        self.aruco_thread_running=True   
-        self.left_foot_polygon_point=None 
-        self.right_foot_polygon_point=None
-        self.foot_numpy_points=None
-        self.foot_scatter_points=None
 
-        self.board_point_lock =threading.Lock()
-        self.data_lock = threading.Lock()
+        # Use new specialized managers
+        self.board_manager = BoardManager()
+        self.coord_transformer = CoordinateTransformer()
+        self.thread_manager = ThreadManager()
+
+        # Board and coordinate data
+        self.board_data = BoardData()
+        self.board_pose_mesh_plotter = None
+
+        # Visualizer reference - will be set later
+        self.visualizer = None
+
+        # Foot processing data - pre-allocated for efficiency
+        self.foot_vectors = {
+            'left_heel': np.full((1, 3), np.nan, dtype=np.float32),
+            'left_toe': np.full((1, 3), np.nan, dtype=np.float32),
+            'right_heel': np.full((1, 3), np.nan, dtype=np.float32),
+            'right_toe': np.full((1, 3), np.nan, dtype=np.float32)
+        }
+        self.foot_numpy_points = [None, None]
+        self.foot_scatter_points = [None, None]
+
+        # CoP processing data
+        self.all_cops = []
+        self.total_weight = 0.0
+
+        # State tracking
+        self._initialized = False
+        self.counter = 0  # For board mesh plotter initialization
+
+        # Legacy attributes for compatibility
         self.board_points_3d = {}
-        self.board_translations = {}
-        self.board_rotations = {}
-        self.board_ip = {}
-        self.relative_translations = {}
-        self.relative_rotations = {}
-        self.ip_addresses = []
-        self.reference_board_ip = None
+        self.reference_board_id = None
+        self.left_foot_polygon_point = None
+        self.right_foot_polygon_point = None
+        self.board_pose = board_pose_estimator()  # Legacy board pose estimator
 
-        self.all_cops=[]
-        self.all_weights=[]
-        self.weight=0
-        self.counter=0
+        # Legacy thread attributes for cleanup compatibility
+        self.bos_thread = None
+        self.bos_thread_running = False
+        self.aruco_thread_ = None
+        self.aruco_thread_running = True
+        self.Cop_thread = None
+        self.Cop_thread_running = True
 
-        self.board_position_data=None
+        # Legacy lock attributes
+        self.board_point_lock = threading.Lock()
+        self.data_lock = threading.Lock()
+
+        logger.info("BOSEstimator initialized with optimized architecture")
+
+    def set_visualizer(self, visualizer):
+        """Set the visualizer reference after initialization"""
+        self.visualizer = visualizer
 
 
     def stop_all_threads(self):
@@ -86,12 +387,12 @@ class BOSEstimator():
         global process_complete
 
         if not self.bos_thread_running :
-            self.bos_thread = threading.Thread(target=bos_estimator.compute_BOS)
+            self.bos_thread = threading.Thread(target=self.compute_BOS)
             self.bos_thread.start()
             self.bos_thread_running=True
             # print("bos_thread is running")
 
-        self.aruco_thread_ = threading.Thread(target=bos_estimator.run_aruco, args=(visualizer,1280, 720, MAT, DIST,frame))
+        self.aruco_thread_ = threading.Thread(target=self.run_aruco, args=(self.visualizer,1280, 720, MAT, DIST,frame))
         self.aruco_thread_.start()
         end_time=time.time
 
@@ -159,7 +460,7 @@ class BOSEstimator():
                 self.board_rotations[board_ids] = rotation_matrices[i]
 
                 board_points_3d, _ = get_rectangle_corners_3d(
-                    translations[i], cv2.Rodrigues(rotation_matrices[i])[0], mat, dist, 0.6, 0.45
+                    translations[i], cv2.Rodrigues(rotation_matrices[i])[0], MAT, DIST, 0.6, 0.45
                 )
 
                 board_position_find_realtime = plot_rectangle_3d_points(translations[ref_index], cv2.Rodrigues(rotation_matrices[ref_index])[0],
@@ -181,19 +482,17 @@ class BOSEstimator():
             self.reference_board_translation=translations[ref_index]
             self.reference_board_rotation=cv2.Rodrigues(rotation_matrices[ref_index])[0]
 
-            if self.counter==0:
-                self.board_pose_mesh_update_graph=BoardMeshPlotter(visualizer.view)
-                self.counter+=1
-            self.board_pose_mesh_update_graph.update_boards(self.board_points_3d,self.reference_board_id)
+            if self.counter==0 and self.visualizer:
+                self.board_pose_mesh_update_graph = BoardMeshPlotter(self.visualizer.view)
+                self.counter += 1
+            if hasattr(self, 'board_pose_mesh_update_graph'):
+                self.board_pose_mesh_update_graph.update_boards(self.board_points_3d, self.reference_board_id)
 
         global stop_flag_aruco, stop_threads
         stop_flag_aruco = True
         stop_threads = True
         
         self.thread_process_all(frame1)
-
-
-    
 
     def compute_BOS(self):
         global stop_flag_aruco, stop_threads
@@ -264,7 +563,8 @@ class BOSEstimator():
 
                     # Compute final global CoP
                     Gcop = total_weighted_cop / total_weight if total_weight != 0 else np.zeros((3, 1))
-                    visualizer.cop_and_gcop_update(self.all_cops,total_weight)
+                    if self.visualizer:
+                        self.visualizer.cop_and_gcop_update(self.all_cops, total_weight)
                     # # Update shared data under lock
                     with data_lock:
                          
@@ -416,7 +716,7 @@ class BOSEstimator():
                         if results.pose_landmarks is None:
                             print("No pose detected!")
                             continue
-                        keypoints_3d_dict = get_keypoints_3d_sealibrary(results.pose_landmarks.landmark, depth_frame1, mat)
+                        keypoints_3d_dict = get_keypoints_3d_sealibrary(results.pose_landmarks.landmark, depth_frame1, MAT)
                         keypoints_matrix = np.array([keypoints_3d_dict[k] if keypoints_3d_dict[k] is not None else [None, None, None] for k in keypoints_3d_dict.keys()])
                         corrected_keypoints = update_buffer(keypoints_matrix)
 
@@ -457,7 +757,8 @@ class BOSEstimator():
                         # visualizer.latest_frame = image1
                         # cv2.imshow(image1)
                         # print("the image is visualizer to update")
-                        visualizer.camera_update(image1)
+                        if self.visualizer:
+                            self.visualizer.camera_update(image1)
                 
  
       
@@ -480,59 +781,99 @@ class BOSEstimator():
  
 
 
-def show_error_message(error_message):
-    """Display an error message in a QMessageBox."""
-    error_dialog = QtWidgets.QMessageBox()
-    error_dialog.setIcon(QtWidgets.QMessageBox.Critical)
-    error_dialog.setWindowTitle("Error")
-    error_dialog.setText("An error occurred:")
-    error_dialog.setInformativeText(error_message)
-    error_dialog.setStandardButtons(QtWidgets.QMessageBox.Ok)
-    error_dialog.setText("Restart Application")
-    error_dialog.exec_()
+def show_error_message(error_message: str):
+    """Display an error message with proper logging and user feedback"""
+    logger.error(f"Application error: {error_message}")
+
+    try:
+        error_dialog = QtWidgets.QMessageBox()
+        error_dialog.setIcon(QtWidgets.QMessageBox.Critical)
+        error_dialog.setWindowTitle("MOBBO Error")
+        error_dialog.setText("An error occurred during processing:")
+        error_dialog.setInformativeText(error_message)
+        error_dialog.setDetailedText(f"Check logs for more details. Time: {time.strftime('%H:%M:%S')}")
+        error_dialog.setStandardButtons(QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Retry)
+        error_dialog.exec_()
+    except Exception as e:
+        logger.critical(f"Failed to show error dialog: {e}")
+        print(f"CRITICAL ERROR: {error_message}")
+
+
+def main():
+    """Optimized main application entry point"""
+    # Setup application
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("MOBBO 3D Motion Analysis")
+    app.setApplicationVersion("2.0 Optimized")
+
+    logger.info("Starting MOBBO application...")
+
+    try:
+        # Create and show loading window
+        loading_window = LoadingWindow()
+        loading_window.show()
+
+        # Initialize core components with error checking
+        frame = Frame_Process()
+        if not frame.is_camera_connected():
+            raise RuntimeError("No RealSense camera detected. Please connect camera and restart.")
+
+        # Initialize optimized BOS estimator
+        bos_estimator = BOSEstimator(frame)
+        visualizer = ArUco3DVisualizer(bos_estimator)
+
+        # Set visualizer reference in BOS estimator
+        bos_estimator.set_visualizer(visualizer)
+
+        # Create worker thread for initialization
+        worker_thread = QtCore.QThread()
+        worker = BOSWorker(frame, bos_estimator)
+        worker.moveToThread(worker_thread)
+
+        # Connect signals with error handling
+        def on_worker_finished():
+            loading_window.close()
+            visualizer.show()
+            logger.info("Application initialization completed")
+
+        def on_worker_error(error_msg):
+            loading_window.close()
+            show_error_message(f"Initialization failed: {error_msg}")
+            app.quit()
+
+        worker.finished.connect(on_worker_finished)
+        worker.error.connect(on_worker_error)
+        worker_thread.started.connect(worker.run)
+        worker.finished.connect(worker_thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        worker_thread.finished.connect(worker_thread.deleteLater)
+
+        # Start worker thread
+        worker_thread.start()
+
+        # Setup graceful shutdown
+        def cleanup_and_exit():
+            logger.info("Shutting down application...")
+            try:
+                bos_estimator.stop_all_threads()
+                frame.stop()
+                logger.info("Cleanup completed successfully")
+            except Exception as e:
+                logger.error(f"Error during cleanup: {e}")
+
+        app.aboutToQuit.connect(cleanup_and_exit)
+
+        # Run application
+        exit_code = app.exec_()
+        logger.info(f"Application exited with code: {exit_code}")
+        return exit_code
+
+    except Exception as e:
+        logger.critical(f"Critical error during startup: {e}")
+        show_error_message(f"Critical startup error: {str(e)}")
+        return 1
 
 
 if __name__ == "__main__":
-    from Frame_Process import *
-
-    app = QtWidgets.QApplication([])
-     
-
-    # Create and show the loading window
-    loading_window = LoadingWindow()
-    loading_window.show()
-
-    # Initialize frame processing and BOS estimator
-    frame = Frame_Process()
-    bos_estimator = BOSEstimator(frame)
-    visualizer = ArUco3DVisualizer(bos_estimator)
-
-    
-
-    # Create a thread and worker for BOS processing
-    thread = QtCore.QThread()
-    worker = BOSWorker(frame, bos_estimator)
-    worker.moveToThread(thread)
-
-    # Connect signals
-    worker.finished.connect(lambda: (
-        loading_window.close(),  # Close loading window
-        visualizer.show()       # Show the visualizer
-    ))
-    worker.error.connect(show_error_message)  # Display errors in a message box
-    thread.started.connect(worker.run)
-    worker.finished.connect(thread.quit)
-    worker.finished.connect(worker.deleteLater)
-    thread.finished.connect(thread.deleteLater)
-
-    # Start the worker thread
-    thread.start()
-
-    # # Exit application gracefully
-    try:
-        sys.exit(app.exec_())
-    except SystemExit:
-        bos_estimator.stop_all_threads()
-        frame.stop()
-        print("Application exited and all threads stopped.")
+    sys.exit(main())
 
